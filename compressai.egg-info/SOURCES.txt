@@ -2,8 +2,8 @@ LICENSE
 README.md
 pyproject.toml
 setup.py
-/home/pc3428/TransTIC/TransTIC/compressai/cpp_exts/ops/ops.cpp
-/home/pc3428/TransTIC/TransTIC/compressai/cpp_exts/rans/rans_interface.cpp
+/WAVE/users2/unix/wkong/compress396/lora/compressai/cpp_exts/ops/ops.cpp
+/WAVE/users2/unix/wkong/compress396/lora/compressai/cpp_exts/rans/rans_interface.cpp
 compressai/__init__.py
 compressai/version.py
 compressai.egg-info/PKG-INFO

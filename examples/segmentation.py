@@ -42,6 +42,7 @@ from datetime import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import torch.nn.functional as F
 
 from torch.utils.data import DataLoader
 from torchvision import transforms
@@ -50,6 +51,7 @@ from collections import OrderedDict
 import pickle
 
 from compressai.zoo import image_models
+from utils.lora_utils import build_lora_config
 
 import yaml
 
@@ -95,21 +97,74 @@ class RateDistortionLoss(nn.Module):
         psnr = 10 * torch.log10(max_pixel / mse)
         return torch.mean(psnr)
 
-    def forward(self, output, target):
+    def forward(self, output, target, mask=None):
         N, _, H, W = target.size()
         out = {}
         num_pixels = N * H * W
+        mse_weight = None
+        mask_focus = None
 
         out["bpp_loss"] = sum(
             (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
             for likelihoods in output["likelihoods"].values()
         )
-        out["mse_loss"] = self.mse(output["x_hat"], target)
+        
+        if mask is not None:
+            if mask.dim() == 3:
+                mask = mask.unsqueeze(1)
+            if mask.shape[2:] != target.shape[2:]:
+                mask = torch.nn.functional.interpolate(
+                    mask, size=(H, W), mode="bilinear", align_corners=False
+                )
+            mask = mask.clamp_min(0.0)
+            mask_focus = mask.flatten(2).mean(-1).view(N, 1, 1, 1).clamp_min(1e-6)
+            mse_weight = mask / mask_focus
+
+        if mse_weight is not None:
+            mse = ((output["x_hat"] - target) ** 2 * mse_weight).sum() / mse_weight.sum()
+            out["mse_loss"] = mse
+            out["bpp_loss"] = out["bpp_loss"] * mask_focus.mean().detach()
+        else:
+            out["mse_loss"] = self.mse(output["x_hat"], target)
+        
         out["rdloss"] = self.lmbda * 255**2 * out["mse_loss"] + out["bpp_loss"]
         
         out["psnr"] = self.psnr(torch.clamp(output["x_hat"],0,1), target)
         return out
 
+
+class MaskDistillationLoss(nn.Module):
+    """Mask distillation loss combining Dice and BCE for mask consistency."""
+    
+    def __init__(self, use_dice=True, use_bce=True):
+        super().__init__()
+        self.use_dice = use_dice
+        self.use_bce = use_bce
+        if self.use_bce:
+            self.bce = nn.BCELoss()
+    
+    def dice_loss(self, pred, target):
+        """Compute Dice loss for region overlap."""
+        smooth = 1.0
+        pred_flat = pred.reshape(-1)
+        target_flat = target.reshape(-1)
+        intersection = (pred_flat * target_flat).sum()
+        return 1 - (2. * intersection + smooth) / (pred_flat.sum() + target_flat.sum() + smooth)
+    
+    def forward(self, pred_mask, target_mask):
+        """
+        Args:
+            pred_mask: predicted soft mask [B, 1, H, W]
+            target_mask: target soft mask [B, 1, H, W]
+        """
+        pred_mask = pred_mask.clamp(0.0, 1.0)
+        target_mask = target_mask.clamp(0.0, 1.0)
+        loss = 0.
+        if self.use_dice:
+            loss += self.dice_loss(pred_mask, target_mask)
+        if self.use_bce:
+            loss += self.bce(pred_mask, target_mask.detach())
+        return loss
 
 class TaskLoss(nn.Module):
     def __init__(self, cfg, device) -> None:
@@ -129,8 +184,25 @@ class TaskLoss(nn.Module):
         self.task_net.eval()
         self.align = Alignment(divisor=32).to(device)
         self.pixel_mean = torch.Tensor([103.530, 116.280, 123.675]).view(-1, 1, 1).to(device)
+        self.mask_keys = ["p2", "p3", "p4", "p5", "p6"]
 
-    def forward(self, output, d, train_mode=False):
+    def _build_mask(self, feat_dict, spatial_hw, detach=False):
+        H, W = spatial_hw
+        masks = []
+        for key in self.mask_keys:
+            feat = feat_dict[key]
+            mag = feat.abs().mean(dim=1, keepdim=True)
+            mag = F.interpolate(mag, size=(H, W), mode="bilinear", align_corners=False)
+            masks.append(mag)
+        mask = torch.stack(masks).sum(0)
+        mask = mask - mask.amin(dim=(2, 3), keepdim=True)
+        mask = mask / (mask.amax(dim=(2, 3), keepdim=True) + 1e-6)
+        mask = mask.clamp(0.0, 1.0)
+        if detach:
+            mask = mask.detach()
+        return mask
+
+    def forward(self, output, d, train_mode=False, return_masks=False):
         with torch.no_grad():
             ## Ground truth for perceptual loss
             d = d.flip(1).mul(255)
@@ -146,13 +218,17 @@ class TaskLoss(nn.Module):
             x_hat = self.align.align(x_hat)
         task_net_out = self.task_net(x_hat)
 
-        distortion_p2 = nn.MSELoss(reduction='none')(gt_out["p2"], task_net_out["p2"])
-        distortion_p3 = nn.MSELoss(reduction='none')(gt_out["p3"], task_net_out["p3"])
-        distortion_p4 = nn.MSELoss(reduction='none')(gt_out["p4"], task_net_out["p4"])
-        distortion_p5 = nn.MSELoss(reduction='none')(gt_out["p5"], task_net_out["p5"])
-        distortion_p6 = nn.MSELoss(reduction='none')(gt_out["p6"], task_net_out["p6"])
+        feat_losses = []
+        for key in self.mask_keys:
+            feat_losses.append(nn.MSELoss(reduction="mean")(gt_out[key], task_net_out[key]))
+        feat_loss = sum(feat_losses) / len(feat_losses)
 
-        return 0.2*(distortion_p2.mean()+distortion_p3.mean()+distortion_p4.mean()+distortion_p5.mean()+distortion_p6.mean())
+        result = {"feat_loss": feat_loss}
+        if return_masks:
+            spatial_hw = (output["x_hat"].shape[2], output["x_hat"].shape[3])
+            result["teacher_mask"] = self._build_mask(gt_out, spatial_hw, detach=True)
+            result["student_mask"] = self._build_mask(task_net_out, spatial_hw, detach=False)
+        return result
 
 
 class AverageMeter:
@@ -212,6 +288,12 @@ def configure_optimizers(net, args):
         for k, p in net.named_parameters()
         if "prompt" in k
     }
+    elif args.TRANSFER_TYPE == "lora":
+        parameters = {
+        k
+        for k, p in net.named_parameters()
+        if "lora_A" in k or "lora_B" in k
+    }
 
     params_dict = dict(net.named_parameters())
 
@@ -223,7 +305,7 @@ def configure_optimizers(net, args):
     return optimizer
 
 
-def train_one_epoch(train_dataloader, optimizer, model, criterion_rd, criterion_task, lmbda):
+def train_one_epoch(train_dataloader, optimizer, model, criterion_rd, criterion_task, criterion_mask, lmbda, args):
     model.train()
     device = next(model.parameters()).device
     tqdm_emu = tqdm.tqdm(enumerate(train_dataloader), total=len(train_dataloader), leave=False)
@@ -234,17 +316,36 @@ def train_one_epoch(train_dataloader, optimizer, model, criterion_rd, criterion_
 
         out_net = model(d)
 
-        out_criterion = criterion_rd(out_net, d)
-        perc_loss = criterion_task(out_net, d)
+        need_masks = bool(criterion_mask) or getattr(args, "USE_MASK_WEIGHTED_RD", False)
+        task_out = criterion_task(out_net, d, train_mode=True, return_masks=need_masks)
+        perc_loss = task_out["feat_loss"]
+        teacher_mask = task_out.get("teacher_mask")
+        student_mask = task_out.get("student_mask")
+
+        if teacher_mask is not None and getattr(args, "USE_MASK_WEIGHTED_RD", False):
+            out_criterion = criterion_rd(out_net, d, mask=teacher_mask)
+        else:
+            out_criterion = criterion_rd(out_net, d)
+        
+        # Total loss computation
         total_loss = perc_loss + lmbda * out_criterion['bpp_loss']
+        
+        mask_loss_value = None
+        if criterion_mask is not None and student_mask is not None and teacher_mask is not None and getattr(args, "MASK_BETA", 0.0) > 0:
+            mask_loss_value = criterion_mask(student_mask, teacher_mask)
+            total_loss = total_loss + args.MASK_BETA * mask_loss_value
+        
+        update_txt = f'[{i*len(d)}/{len(train_dataloader.dataset)}] | Loss: {total_loss.item():.3f} | Distortion: {perc_loss.item():.5f} | Bpp: {out_criterion["bpp_loss"].item():.4f}'
+        if mask_loss_value is not None:
+            update_txt += f' | Mask: {mask_loss_value.item():.4f}'
+        
         total_loss.backward()
         optimizer.step()
 
-        update_txt=f'[{i*len(d)}/{len(train_dataloader.dataset)}] | Loss: {total_loss.item():.3f} | Distortion loss: {perc_loss.item():.5f} | Bpp loss: {out_criterion["bpp_loss"].item():.4f}'
         tqdm_emu.set_postfix_str(update_txt, refresh=True)
 
 
-def validation_epoch(epoch, val_dataloader, model, criterion_rd, criterion_task, lmbda):
+def validation_epoch(epoch, val_dataloader, model, criterion_rd, criterion_task, lmbda, args, criterion_mask=None):
     model.eval()
     device = next(model.parameters()).device
 
@@ -264,9 +365,21 @@ def validation_epoch(epoch, val_dataloader, model, criterion_rd, criterion_task,
 
             out_net = model(align_d)
             out_net['x_hat'] = align.resume(out_net['x_hat']).clamp_(0, 1)
-            out_criterion = criterion_rd(out_net, d)
-            perc_loss = criterion_task(out_net, d)
+            
+            need_masks = bool(criterion_mask) or getattr(args, "USE_MASK_WEIGHTED_RD", False)
+            task_out = criterion_task(out_net, d, return_masks=need_masks)
+            perc_loss = task_out["feat_loss"]
+            teacher_mask = task_out.get("teacher_mask")
+
+            if teacher_mask is not None and getattr(args, "USE_MASK_WEIGHTED_RD", False):
+                out_criterion = criterion_rd(out_net, d, mask=teacher_mask)
+            else:
+                out_criterion = criterion_rd(out_net, d)
+            
             total_loss = perc_loss + lmbda * out_criterion['bpp_loss']
+            if criterion_mask is not None and task_out.get("student_mask") is not None and teacher_mask is not None and getattr(args, "MASK_BETA", 0.0) > 0:
+                mask_loss_value = criterion_mask(task_out["student_mask"], teacher_mask)
+                total_loss = total_loss + args.MASK_BETA * mask_loss_value
 
             bpp_loss.update(out_criterion["bpp_loss"])
             mse_loss.update(out_criterion["mse_loss"])
@@ -421,10 +534,24 @@ def main(argv):
             cfg.MODEL.META_ARCHITECTURE = 'GeneralizedRCNN_with_Rate'
             predictor = ModPredictor(cfg)
 
-    net = image_models[args.model](quality=int(args.quality_level), prompt_config=args)
+    # net = image_models[args.model](quality=int(args.quality_level), prompt_config=args)
+    if args.TRANSFER_TYPE == "lora":
+        lora_cfg = build_lora_config(args)
+        net = image_models[args.model](quality=int(args.quality_level),
+                                    prompt_config=args,
+                                    lora_config=lora_cfg)
+    else:
+        net = image_models[args.model](quality=int(args.quality_level),
+                                   prompt_config=args)
     net = net.to(device)
 
-    if args.TRANSFER_TYPE == "prompt":
+    if args.TRANSFER_TYPE == "lora":
+        for p in net.parameters():
+            p.requires_grad = False
+        for k, p in net.named_parameters():
+            if k.endswith("lora_A") or k.endswith("lora_B"):
+                p.requires_grad = True
+    elif args.TRANSFER_TYPE == "prompt":
         for k, p in net.named_parameters():
             if "prompt" not in k:
                 p.requires_grad = False
@@ -433,6 +560,13 @@ def main(argv):
     lr_scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=[], gamma=0.1)
     rdcriterion = RateDistortionLoss(lmbda=args.lmbda)
     taskcriterion = TaskLoss(cfg, device)
+    
+    # Instantiate mask distillation loss if enabled
+    maskcriterion = None
+    if hasattr(args, 'MASK_BETA') and args.MASK_BETA > 0:
+        use_dice = not hasattr(args, 'MASK_LOSS_TYPE') or args.MASK_LOSS_TYPE in ['dice', 'combined']
+        use_bce = not hasattr(args, 'MASK_LOSS_TYPE') or args.MASK_LOSS_TYPE in ['bce', 'combined']
+        maskcriterion = MaskDistillationLoss(use_dice=use_dice, use_bce=use_bce)
 
     last_epoch = 0
     if args.checkpoint: 
@@ -456,11 +590,11 @@ def main(argv):
         test_epoch(test_dataloader, net, rdcriterion, predictor, evaluator)
         return
 
-    best_loss = validation_epoch(-1, val_dataloader, net, rdcriterion, taskcriterion, args.VPT_lmbda)
+    best_loss = validation_epoch(-1, val_dataloader, net, rdcriterion, taskcriterion, args.VPT_lmbda, args, maskcriterion)
     tqrange = tqdm.trange(last_epoch, args.epochs)
     for epoch in tqrange:
-        train_one_epoch(train_dataloader, optimizer, net, rdcriterion, taskcriterion, args.VPT_lmbda)
-        loss = validation_epoch(epoch, val_dataloader, net, rdcriterion, taskcriterion, args.VPT_lmbda)
+        train_one_epoch(train_dataloader, optimizer, net, rdcriterion, taskcriterion, maskcriterion, args.VPT_lmbda, args)
+        loss = validation_epoch(epoch, val_dataloader, net, rdcriterion, taskcriterion, args.VPT_lmbda, args, maskcriterion)
         lr_scheduler.step()
 
         is_best = loss < best_loss
@@ -481,6 +615,7 @@ def main(argv):
             )
             if epoch%10==9:
                 shutil.copyfile(base_dir+'checkpoint.pth.tar', base_dir+ f"checkpoint_{epoch}.pth.tar" )
+
     
 
 if __name__ == "__main__":

@@ -1,0 +1,62 @@
+root: logs
+exp_name: "eval_lora_seg_q2"
+
+# LoRA-TransTIC Segmentation Evaluation (Quality 2)
+model: "tic_lora"
+dataset: "coco"
+dataset_path: /WAVE/projects/visual-coding-class/datasets/COCO2017/
+maskrcnn_path: checkpoints/base_seg.pkl
+checkpoint: logs/train_lora_seg_q2/2/checkpoint.pth.tar  # fine-tuned LoRA checkpoint
+
+# optimization
+epochs: 40
+learning_rate: 1.e-4
+aux_learning_rate: 1.e-3
+num_workers: 4
+quality_level: 2
+lmbda: 0.0035
+batch_size: 8
+test_batch_size: 1
+patch_size: 256
+clip_max_norm: 1.0
+
+# runtime
+cuda: True
+gpu_id: 0
+save: True
+seed: 42
+
+# prompting
+LOCATION: 'prepend'
+DEEP: True
+NUM_TOKENS: 16
+INITIATION: 'random'
+PROJECT: -1
+DROPOUT: 0.
+ARCHITECT: 'both'
+VPT_lmbda: 1
+WINDOW: 'same'
+HYPERPRIOR: False
+RETURN_ATTENTION: False
+MODEL_DECODER: False
+MASK_DOWNSAMPLE: 2
+DECODER_BLOCK: [1,2,3,4]
+
+# transfer settings
+TRANSFER_TYPE: 'lora'
+
+# LoRA hyperparameters
+LORA_ENABLED: True
+LORA_RANK: 8
+LORA_ALPHA: 16.0
+LORA_DROPOUT: 0.05
+LORA_TARGETS:
+  - attn_qkv
+  - attn_proj
+  - mlp_fc1
+  - mlp_fc2
+
+# Task-aware loss settings
+MASK_BETA: 0.5
+USE_MASK_WEIGHTED_RD: True
+MASK_LOSS_TYPE: "combined"  # "dice", "bce", or "combined"

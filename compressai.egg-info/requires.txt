@@ -6,18 +6,18 @@ torchvision
 pytorch-msssim
 
 [all]
-jupyter
-mypy
-flake8
-sphinx
 furo
-flake8-comprehensions
-ipywidgets
-pytest-cov
-black
-flake8-bugbear
+sphinx
 pytest
+black
+flake8
 isort
+flake8-comprehensions
+mypy
+flake8-bugbear
+pytest-cov
+jupyter
+ipywidgets
 
 [dev]
 pytest

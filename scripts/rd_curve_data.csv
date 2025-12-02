@@ -1,0 +1,27 @@
+Method,Quality,Task,BPP,mAP
+Base Codec,1,Detection,0.1096,30.0
+Base Codec,2,Detection,0.13341,33.1
+Base Codec,3,Detection,0.19298,35.3
+Base Codec,4,Detection,0.26332,37.0
+Base Codec,1,Segmentation,0.1096,27.500000000000004
+Base Codec,2,Segmentation,0.13341,30.3
+Base Codec,3,Segmentation,0.19298,32.5
+Base Codec,4,Segmentation,0.26332,34.1
+TransTIC,1,Detection,0.11199,36.3
+TransTIC,2,Detection,0.16531,38.0
+TransTIC,3,Detection,0.22017,38.6
+TransTIC,4,Detection,0.34329,39.2
+TransTIC,1,Segmentation,0.13342,34.1
+TransTIC,2,Segmentation,0.19699,35.3
+TransTIC,3,Segmentation,0.27501,35.9
+TransTIC,4,Segmentation,0.40171,36.4
+LoRA,1,Detection,0.17082,38.357
+LoRA,2,Detection,0.23711,39.019
+LoRA,3,Detection,0.32938,39.451
+LoRA,4,Detection,0.49625,39.765
+LoRA,1,Segmentation,0.19647,35.617
+LoRA,2,Segmentation,0.28132,36.274
+LoRA,3,Segmentation,0.38269,36.592
+LoRA,4,Segmentation,0.56858,36.787
+Uncompressed,0,Detection,24.0,40.2
+Uncompressed,0,Segmentation,24.0,37.2

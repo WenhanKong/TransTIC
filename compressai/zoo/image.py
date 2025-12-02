@@ -42,6 +42,8 @@ from compressai.models import (
 
 from .pretrained import load_pretrained
 
+from compressai.layers.lora import LoRAConfig
+
 __all__ = [
     "bmshj2018_factorized",
     "bmshj2018_hyperprior",
@@ -472,3 +474,32 @@ def tic_promptmodel_first2(quality, metric="mse", pretrained=False, progress=Tru
         raise ValueError(f'Invalid quality "{quality}", should be between (1, 8)')
 
     return _load_model("tic_promptmodel_first2", metric, quality, pretrained, progress, **kwargs)
+
+def tic_lora(quality, metric="mse", pretrained=False, progress=True, **kwargs):
+    r"""Neural image compression framework from Ming Lu and Zhan Ma
+    "High-Efficiency Lossy Image Coding Through Adaptive Neighborhood Information Aggregation"
+
+    Args:
+        quality (int): Quality levels (1: lowest, highest: 8)
+        metric (str): Optimized metric, choose from ('mse', 'ms-ssim')
+        pretrained (bool): If True, returns a pre-trained model
+        progress (bool): If True, displays a progress bar of the download to stderr
+    """
+    
+    if metric not in ("mse", "ms-ssim"):
+        raise ValueError(f'Invalid metric "{metric}"')
+
+    if quality < 1 or quality > 8:
+        raise ValueError(f'Invalid quality "{quality}", should be between (1, 8)')
+
+    lora_config = kwargs.pop('lora_config', None)
+    if lora_config is None:
+        lora_config = LoRAConfig(
+            enabled=True,
+            rank=kwargs.pop('lora_rank', 8),
+            alpha=kwargs.pop('lora_alpha', 16),
+            dropout=kwargs.pop('lora_dropout', 0.0),
+            targets=kwargs.pop('lora_targets', ("attn_qkv", "attn_proj", "mlp_fc1", "mlp_fc2")),
+        )
+    
+    return _load_model("tic_promptmodel_first2", metric, quality, pretrained, progress, lora_config=lora_config, **kwargs)

@@ -43,6 +43,7 @@ import math
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 
 from .gdn import GDN
+from .lora import LoRAConfig, LoRALinear
 
 __all__ = [
     "AttentionBlock",
@@ -56,6 +57,7 @@ __all__ = [
     "QReLU",
     "RSTB",
     "RSTB_PromptModel",
+    "LoRAConfig"
 ]
 
 
@@ -357,14 +359,15 @@ class PatchUnEmbed(nn.Module):
 
 
 class Mlp(nn.Module):
-    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, drop=0.):
+    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, drop=0., 
+                 lora_config: LoRAConfig=None):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
-        self.fc1 = nn.Linear(in_features, hidden_features)
+        self.fc1 = LoRALinear(in_features, hidden_features, lora_config=lora_config, target="mlp_fc1")
         self.act = act_layer()
-        self.fc2 = nn.Linear(hidden_features, out_features)
-        self.drop = nn.Dropout(drop)
+        self.fc2 = LoRALinear(hidden_features, out_features, lora_config=lora_config, target="mlp_fc2")
+        self.drop = nn.Dropout(drop) 
 
     def forward(self, x):
         x = self.fc1(x)
@@ -416,9 +419,10 @@ class WindowAttention(nn.Module):
         qk_scale (float | None, optional): Override default qk scale of head_dim ** -0.5 if set
         attn_drop (float, optional): Dropout ratio of attention weight. Default: 0.0
         proj_drop (float, optional): Dropout ratio of output. Default: 0.0
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
-    def __init__(self, dim, window_size, num_heads, qkv_bias=True, qk_scale=None, attn_drop=0., proj_drop=0.):
+    def __init__(self, dim, window_size, num_heads, qkv_bias=True, qk_scale=None, attn_drop=0., proj_drop=0., lora_config: LoRAConfig=None):
 
         super().__init__()
         self.dim = dim
@@ -444,9 +448,14 @@ class WindowAttention(nn.Module):
         relative_position_index = relative_coords.sum(-1)  # Wh*Ww, Wh*Ww
         self.register_buffer("relative_position_index", relative_position_index)
 
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        # self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.qkv = LoRALinear(dim, dim * 3, bias=qkv_bias, 
+                              lora_config=lora_config, 
+                              target="attn_qkv")
         self.attn_drop = nn.Dropout(attn_drop)
-        self.proj = nn.Linear(dim, dim)
+        self.proj = LoRALinear(dim, dim, bias=True, 
+                               lora_config=lora_config, 
+                               target="attn_proj")
 
         self.proj_drop = nn.Dropout(proj_drop)
 
@@ -513,11 +522,12 @@ class WindowAttention(nn.Module):
 class PromptedWindowAttention(WindowAttention):
     def __init__(
         self, num_prompts, prompt_location, dim, window_size, num_heads,
-        qkv_bias=True, qk_scale=None, attn_drop=0., proj_drop=0.
+        qkv_bias=True, qk_scale=None, attn_drop=0., proj_drop=0.,
+        lora_config: LoRAConfig=None
     ):
         super(PromptedWindowAttention, self).__init__(
             dim, window_size, num_heads, qkv_bias, qk_scale,
-            attn_drop, proj_drop)
+            attn_drop, proj_drop, lora_config=lora_config)
         self.num_prompts = num_prompts
         self.prompt_location = prompt_location
 
@@ -608,11 +618,12 @@ class SwinTransformerBlock(nn.Module):
         drop_path (float, optional): Stochastic depth rate. Default: 0.0
         act_layer (nn.Module, optional): Activation layer. Default: nn.GELU
         norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
     def __init__(self, dim, input_resolution, num_heads, window_size=7, shift_size=0,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0., drop_path=0.,
-                 act_layer=nn.GELU, norm_layer=nn.LayerNorm):
+                 act_layer=nn.GELU, norm_layer=nn.LayerNorm, lora_config: LoRAConfig=None):
         super().__init__()
         self.dim = dim
         self.input_resolution = input_resolution
@@ -630,12 +641,14 @@ class SwinTransformerBlock(nn.Module):
         self.norm1 = norm_layer(dim)
         self.attn = WindowAttention(
             dim, window_size=to_2tuple(self.window_size), num_heads=num_heads,
-            qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop)
+            qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop, 
+            lora_config=lora_config)
 
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
-        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
+        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop, 
+                       lora_config=lora_config)
 
         if self.shift_size > 0:
             attn_mask = self.calculate_mask(self.input_resolution)
@@ -744,15 +757,16 @@ class PromptedSwinTransformerBlock(SwinTransformerBlock):
         drop_path (float, optional): Stochastic depth rate. Default: 0.0
         act_layer (nn.Module, optional): Activation layer. Default: nn.GELU
         norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
     def __init__(self, num_prompts, prompt_location, dim, input_resolution, num_heads, window_size=7, shift_size=0,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0., drop_path=0.,
-                 act_layer=nn.GELU, norm_layer=nn.LayerNorm, prompt_deep=True):
+                 act_layer=nn.GELU, norm_layer=nn.LayerNorm, prompt_deep=True, lora_config: LoRAConfig=None):
         super().__init__(
             dim, input_resolution, num_heads, window_size,
             shift_size, mlp_ratio, qkv_bias, qk_scale, drop,
-            attn_drop, drop_path, act_layer, norm_layer)
+            attn_drop, drop_path, act_layer, norm_layer, lora_config=lora_config)
         
         self.num_prompts = num_prompts
         self.prompt_location = prompt_location
@@ -762,7 +776,8 @@ class PromptedSwinTransformerBlock(SwinTransformerBlock):
                 num_prompts, prompt_location,
                 dim, window_size=to_2tuple(self.window_size),
                 num_heads=num_heads, qkv_bias=qkv_bias, qk_scale=qk_scale,
-                attn_drop=attn_drop, proj_drop=drop)
+                attn_drop=attn_drop, proj_drop=drop, 
+                lora_config=lora_config)
                 
 
     def forward(self, x, x_size):
@@ -843,13 +858,15 @@ class BasicLayer(nn.Module):
         drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
                  drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False,
                  block_module=SwinTransformerBlock,
-                 prompt_config=None):
+                 prompt_config=None,
+                 lora_config: LoRAConfig=None):
 
         super().__init__()
         self.dim = dim
@@ -874,7 +891,8 @@ class BasicLayer(nn.Module):
                         qkv_bias=qkv_bias, qk_scale=qk_scale,
                         drop=drop, attn_drop=attn_drop,
                         drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,  # noqa
-                        norm_layer=norm_layer, prompt_deep =prompt_config.DEEP
+                        norm_layer=norm_layer, prompt_deep =prompt_config.DEEP,
+                        lora_config=lora_config
                         )
                     for i in range(depth)])
                 if prompt_config.LOCATION != "prepend":
@@ -901,7 +919,9 @@ class BasicLayer(nn.Module):
                     qkv_bias=qkv_bias, qk_scale=qk_scale,
                     drop=drop, attn_drop=attn_drop,
                     drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,  # noqa
-                    norm_layer=norm_layer)
+                    norm_layer=norm_layer,
+                    lora_config=lora_config
+                    )
                 for i in range(depth)])
             
 
@@ -970,10 +990,12 @@ class RSTB(nn.Module):
         drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None.
     """
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
-                 drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False, prompt_config=None):
+                 drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False, prompt_config=None,
+                 lora_config: LoRAConfig=None):
         super(RSTB, self).__init__()
 
         self.dim = dim
@@ -999,7 +1021,8 @@ class RSTB(nn.Module):
                                             norm_layer=norm_layer,
                                             use_checkpoint=use_checkpoint,
                                             block_module=PromptedSwinTransformerBlock,
-                                            prompt_config=prompt_config
+                                            prompt_config=prompt_config,
+                                            lora_config=lora_config,
                                             )
         else:
             self.residual_group = BasicLayer(dim=dim,
@@ -1012,7 +1035,8 @@ class RSTB(nn.Module):
                                             drop=drop, attn_drop=attn_drop,
                                             drop_path=drop_path,
                                             norm_layer=norm_layer,
-                                            use_checkpoint=use_checkpoint
+                                            use_checkpoint=use_checkpoint,
+                                            lora_config=lora_config,
                                             )
 
         self.patch_embed = PatchEmbed()
@@ -1049,11 +1073,13 @@ class RSTB_PromptModel(nn.Module):
         drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None.
     """
 
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
-                 drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False, prompt_config=None):
+                 drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False, prompt_config=None,
+                 lora_config: LoRAConfig=None):
         super(RSTB_PromptModel, self).__init__()
 
         self.dim = dim
@@ -1079,7 +1105,8 @@ class RSTB_PromptModel(nn.Module):
                                     norm_layer=norm_layer,
                                     use_checkpoint=use_checkpoint,
                                     block_module=PromptedSwinTransformerBlock,
-                                    prompt_config=prompt_config
+                                    prompt_config=prompt_config,
+                                    lora_config=lora_config
                                     )
 
         self.patch_embed = PatchEmbed()
@@ -1119,13 +1146,15 @@ class BasicLayer_PromptModel(nn.Module):
         drop_path (float | tuple[float], optional): Stochastic depth rate. Default: 0.0
         norm_layer (nn.Module, optional): Normalization layer. Default: nn.LayerNorm
         use_checkpoint (bool): Whether to use checkpointing to save memory. Default: False.
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
     def __init__(self, dim, input_resolution, depth, num_heads, window_size,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0.,
                  drop_path=0., norm_layer=nn.LayerNorm, use_checkpoint=False,
                  block_module=SwinTransformerBlock,
-                 prompt_config=None):
+                 prompt_config=None,
+                 lora_config: LoRAConfig=None):
 
         super().__init__()
         self.dim = dim
@@ -1150,7 +1179,9 @@ class BasicLayer_PromptModel(nn.Module):
                     qkv_bias=qkv_bias, qk_scale=qk_scale,
                     drop=drop, attn_drop=attn_drop,
                     drop_path=drop_path[i] if isinstance(drop_path, list) else drop_path,  # noqa
-                    norm_layer=norm_layer)
+                    norm_layer=norm_layer,
+                    lora_config=lora_config
+                    )
                 for i in range(depth)])
 
     def forward(self, x, m, x_size):
@@ -1194,11 +1225,12 @@ class ModelPromptedSwinTransformerBlock(SwinTransformerBlock):
         drop_path (float, optional): Stochastic depth rate. Default: 0.0
         act_layer (nn.Module, optional): Activation layer. Default: nn.GELU
         norm_layer (nn.Module, optional): Normalization layer.  Default: nn.LayerNorm
+        lora_config (LoRAConfig, optional): Configuration for LoRA layers. Default: None
     """
 
     def __init__(self, prompt_config, dim, input_resolution, num_heads, window_size=7, shift_size=0,
                  mlp_ratio=4., qkv_bias=True, qk_scale=None, drop=0., attn_drop=0., drop_path=0.,
-                 act_layer=nn.GELU, norm_layer=nn.LayerNorm):
+                 act_layer=nn.GELU, norm_layer=nn.LayerNorm, lora_config: LoRAConfig=None):
         super(SwinTransformerBlock, self).__init__()
         
         self.dim = dim
@@ -1217,12 +1249,14 @@ class ModelPromptedSwinTransformerBlock(SwinTransformerBlock):
         self.norm1 = norm_layer(dim)
         self.attn = WindowAttention(
             dim, window_size=to_2tuple(self.window_size), num_heads=num_heads,
-            qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop)
+            qkv_bias=qkv_bias, qk_scale=qk_scale, attn_drop=attn_drop, proj_drop=drop,
+            lora_config=lora_config)
 
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
-        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
+        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop, 
+                       lora_config=lora_config)
 
         if self.shift_size > 0:
             attn_mask = self.calculate_mask(self.input_resolution, window_size, shift_size)
@@ -1240,7 +1274,8 @@ class ModelPromptedSwinTransformerBlock(SwinTransformerBlock):
                 self.num_prompts, self.prompt_location,
                 dim, window_size=to_2tuple(self.window_size),
                 num_heads=num_heads, qkv_bias=qkv_bias, qk_scale=qk_scale,
-                attn_drop=attn_drop, proj_drop=drop)
+                attn_drop=attn_drop, proj_drop=drop,
+                lora_config=lora_config)
 
     def calculate_mask(self, x_size, window_size, shift_size):
         # calculate attention mask for SW-MSA

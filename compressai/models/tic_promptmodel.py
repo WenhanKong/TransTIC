@@ -1,5 +1,6 @@
 import math
 from click import prompt
+from compressai.layers.lora import LoRAConfig
 import torch
 import torch.nn as nn
 from compressai.entropy_models import EntropyBottleneck, GaussianConditional
@@ -112,7 +113,8 @@ class TIC_PromptModel_first2(nn.Module):
     """
     Modified from TIC (Lu et al., "Transformer-based Image Compression," DCC2022.)
     """
-    def __init__(self, N=128, M=192, prompt_config=None, input_resolution=(256,256)):
+    def __init__(self, N=128, M=192, prompt_config=None, input_resolution=(256,256),
+                 lora_config: LoRAConfig=None):
         super().__init__()
 
         depths = [2, 4, 6, 2, 2, 2]
@@ -133,6 +135,8 @@ class TIC_PromptModel_first2(nn.Module):
         else:
             architect = None
 
+        self.lora_config = lora_config
+        
         # stochastic depth
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))] 
 
@@ -153,7 +157,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:0]):sum(depths[:1])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= prompt_config
+                        prompt_config= prompt_config,
+                        lora_config=lora_config
         )
         self.g_a2 = conv(N, N, kernel_size=3, stride=2)
         self.g_a2_prompt = conv(N, N, kernel_size=3, stride=2)
@@ -169,7 +174,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:1]):sum(depths[:2])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= prompt_config
+                        prompt_config= prompt_config,
+                        lora_config=lora_config
         )
         self.g_a4 = conv(N, N, kernel_size=3, stride=2)
         self.g_a5 = RSTB(dim=N,
@@ -183,7 +189,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:2]):sum(depths[:3])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= None 
+                        prompt_config= None,
+                        lora_config=lora_config
         )
         self.g_a6 = conv(N, M, kernel_size=3, stride=2)
         self.g_a7 = RSTB(dim=M,
@@ -197,7 +204,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:3]):sum(depths[:4])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= None
+                        prompt_config= None,
+                        lora_config=lora_config
         )
 
         self.h_a0 = conv(M, N, kernel_size=3, stride=2)
@@ -212,6 +220,7 @@ class TIC_PromptModel_first2(nn.Module):
                          drop_path=dpr[sum(depths[:4]):sum(depths[:5])],
                          norm_layer=norm_layer,
                          use_checkpoint=use_checkpoint,
+                         lora_config=lora_config,
         )
         self.h_a2 = conv(N, N, kernel_size=3, stride=2)
         self.h_a3 = RSTB(dim=N,
@@ -225,6 +234,7 @@ class TIC_PromptModel_first2(nn.Module):
                          drop_path=dpr[sum(depths[:5]):sum(depths[:6])],
                          norm_layer=norm_layer,
                          use_checkpoint=use_checkpoint,
+                         lora_config=lora_config,
         )
 
         depths = depths[::-1]
@@ -240,6 +250,7 @@ class TIC_PromptModel_first2(nn.Module):
                          drop_path=dpr[sum(depths[:0]):sum(depths[:1])],
                          norm_layer=norm_layer,
                          use_checkpoint=use_checkpoint,
+                         lora_config=lora_config,
         )
         self.h_s1 = deconv(N, N, kernel_size=3, stride=2)
         self.h_s2 = RSTB(dim=N,
@@ -253,6 +264,7 @@ class TIC_PromptModel_first2(nn.Module):
                          drop_path=dpr[sum(depths[:1]):sum(depths[:2])],
                          norm_layer=norm_layer,
                          use_checkpoint=use_checkpoint,
+                         lora_config=lora_config,
         )
         self.h_s3 = deconv(N, M*2, kernel_size=3, stride=2)
         
@@ -270,7 +282,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:2]):sum(depths[:3])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config=  prompt_config if architect in ['both', 'decoder'] and 1 in prompt_config.DECODER_BLOCK else None
+                        prompt_config=  prompt_config if architect in ['both', 'decoder'] and 1 in prompt_config.DECODER_BLOCK else None,
+                        lora_config=lora_config
         )
         self.g_s1 = deconv(M, N, kernel_size=3, stride=2)
         self.g_s2 = decoder_blocks[1](dim=N,
@@ -284,7 +297,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:3]):sum(depths[:4])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config=  prompt_config if architect in ['both', 'decoder'] and 2 in prompt_config.DECODER_BLOCK else None
+                        prompt_config=  prompt_config if architect in ['both', 'decoder'] and 2 in prompt_config.DECODER_BLOCK else None,
+                        lora_config=lora_config
         )
         self.g_s3 = deconv(N, N, kernel_size=3, stride=2)
         self.g_s4 = decoder_blocks[2](dim=N,
@@ -298,7 +312,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:4]):sum(depths[:5])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= prompt_config if architect in ['both', 'decoder'] and 3 in prompt_config.DECODER_BLOCK else None
+                        prompt_config= prompt_config if architect in ['both', 'decoder'] and 3 in prompt_config.DECODER_BLOCK else None,
+                        lora_config=lora_config
         )
         self.g_s5 = deconv(N, N, kernel_size=3, stride=2)
         self.g_s6 = decoder_blocks[3](dim=N,
@@ -312,7 +327,8 @@ class TIC_PromptModel_first2(nn.Module):
                         drop_path=dpr[sum(depths[:5]):sum(depths[:6])],
                         norm_layer=norm_layer,
                         use_checkpoint=use_checkpoint,
-                        prompt_config= prompt_config if architect in ['both', 'decoder'] and 4 in prompt_config.DECODER_BLOCK else None
+                        prompt_config= prompt_config if architect in ['both', 'decoder'] and 4 in prompt_config.DECODER_BLOCK else None,
+                        lora_config=lora_config
         )
         self.g_s7 = deconv(N, 3, kernel_size=5, stride=2)
 

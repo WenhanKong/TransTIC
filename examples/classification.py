@@ -50,6 +50,7 @@ from torchvision import transforms
 from torchvision.models import resnet50
 
 from compressai.datasets import ImageFolder
+from compressai.layers.lora import LoRAConfig
 from compressai.zoo import image_models
 
 import yaml
@@ -198,7 +199,14 @@ def configure_optimizers(net, args):
         for k, p in net.named_parameters()
         if "prompt" in k
     }
+    elif args.TRANSFER_TYPE == "lora":
+        parameters = {
+        k
+        for k, p in net.named_parameters()
+        if "lora_A" in k or "lora_B" in k
+    }
 
+    
     params_dict = dict(net.named_parameters())
 
     optimizer = optim.Adam(
@@ -337,10 +345,30 @@ def main(argv):
     val_dataloader = DataLoader(val_dataset,batch_size=args.test_batch_size,num_workers=args.num_workers,shuffle=False,pin_memory=(device == "cuda"),)
     test_dataloader = DataLoader(test_dataset,batch_size=args.test_batch_size,num_workers=args.num_workers,shuffle=False,pin_memory=(device == "cuda"),)
 
-    net = image_models[args.model](quality=int(args.quality_level), prompt_config=args)
+    # net = image_models[args.model](quality=int(args.quality_level), prompt_config=args)
+    if args.TRANSFER_TYPE == "lora":
+        lora_cfg = LoRAConfig(
+            enabled=args.LORA_ENABLED,
+            rank=args.LORA_RANK,
+            alpha=args.LORA_ALPHA,
+            dropout=args.LORA_DROPOUT,
+            targets=tuple(args.LORA_TARGETS),
+        )
+        net = image_models[args.model](quality=int(args.quality_level),
+                                    prompt_config=args,
+                                    lora_config=lora_cfg)
+    else:
+        net = image_models[args.model](quality=int(args.quality_level),
+                                   prompt_config=args)
     net = net.to(device)
 
-    if args.TRANSFER_TYPE == "prompt":
+    if args.TRANSFER_TYPE == "lora":
+        for p in net.parameters():
+            p.requires_grad = False
+        for k, p in net.named_parameters():
+            if "lora_A" in k or "lora_B" in k:
+                p.requires_grad = True
+    elif args.TRANSFER_TYPE == "prompt":
         for k, p in net.named_parameters():
             if "prompt" not in k:
                 p.requires_grad = False
